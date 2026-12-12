@@ -1,11 +1,10 @@
 'use strict';
 
 const crypto = require('node:crypto');
-const { getStore } = require('@netlify/blobs');
+const { connectLambda, getStore } = require('@netlify/blobs');
 const { CatanRoom, GameError } = require('../../lib/game');
 
 const STORE_NAME = 'catan-online-rooms';
-const store = getStore({ name: STORE_NAME, consistency: 'strong' });
 const ADMIN_TOKEN = process.env.ADMIN_TOKEN || '';
 
 class ConflictError extends Error {}
@@ -36,7 +35,11 @@ function reviveRoom(roomData) {
   return room;
 }
 
-async function loadRoom(code) {
+function roomStore() {
+  return getStore({ name: STORE_NAME, consistency: 'strong' });
+}
+
+async function loadRoom(code, store) {
   if (!code) throw new GameError('缺少房间邀请码');
   const result = await store.getWithMetadata(
     `room-${String(code).toUpperCase()}`,
@@ -51,7 +54,7 @@ async function loadRoom(code) {
   return record;
 }
 
-async function saveRoom(record) {
+async function saveRoom(record, store) {
   const code = record.room.code;
   const data = { ...record };
   delete data.etag;
@@ -96,6 +99,7 @@ function stateResponse(record, player, isAdmin, forceWelcome = false) {
 }
 
 async function handleEvent(event) {
+  connectLambda(event);
   if (event.httpMethod === 'OPTIONS') return json(200, { ok: true });
   if (event.httpMethod !== 'POST') return json(405, { error: '只支持 POST 请求' });
 
@@ -107,6 +111,7 @@ async function handleEvent(event) {
   }
 
   try {
+    const store = roomStore();
     if (body.type === 'create') {
       let code;
       for (let attempt = 0; attempt < 20; attempt += 1) {
@@ -129,17 +134,17 @@ async function handleEvent(event) {
       return json(200, stateResponse(record, room.players[0], false, true));
     }
 
-    const record = await loadRoom(body.code);
+    const record = await loadRoom(body.code, store);
     const room = record.room;
     let player;
     if (body.type === 'join') {
       player = room.join(body.name);
-      await saveRoom(record);
+      await saveRoom(record, store);
       return json(200, stateResponse(record, player, false, true));
     }
     if (body.type === 'resume') {
       player = room.restorePlayer(body.token);
-      await saveRoom(record);
+      await saveRoom(record, store);
       return json(200, stateResponse(record, player, false, true));
     }
 
@@ -149,7 +154,7 @@ async function handleEvent(event) {
 
     if (body.type === 'state') {
       const botMoved = advanceBotIfDue(record);
-      if (botMoved) await saveRoom(record);
+      if (botMoved) await saveRoom(record, store);
       return json(200, stateResponse(record, player, isAdmin));
     }
 
@@ -192,7 +197,7 @@ async function handleEvent(event) {
     }
     record.version += 1;
     advanceBotIfDue(record);
-    await saveRoom(record);
+    await saveRoom(record, store);
     return json(200, stateResponse(record, player, isAdmin));
   } catch (error) {
     if (error instanceof ConflictError) {
